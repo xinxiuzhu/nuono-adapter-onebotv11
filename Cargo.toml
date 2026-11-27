@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "nuono-adapter-onebotv11"
+version = "0.1.0"
+edition = "2024"
+authors = ["Nuono Team"]
+rust-version = "1.100.0"
+license = "Apache-2.0"
+description = "OneBot v11 协议适配器，为 Nuono 提供反向 WebSocket 连接、事件归一化与消息收发能力"
+repository = "https://github.com/xinxiuzhu/nuono-adapter-onebotv11"
+publish = false
+
+[package.metadata.nuono]
+kind = "adapter"
+id = "onebotv11"
+name = "OneBot v11"
+
+[dependencies]
+nuono-adapter = { git = "https://github.com/xinxiuzhu/nuono.git", branch = "main" }
+nuono-app = { git = "https://github.com/xinxiuzhu/nuono.git", branch = "main" }
+nuono-error = { git = "https://github.com/xinxiuzhu/nuono.git", branch = "main" }
+serde_json = "1.0"
+async-trait = "0.1"
+
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.release]
+debug = 0
+incremental = true
