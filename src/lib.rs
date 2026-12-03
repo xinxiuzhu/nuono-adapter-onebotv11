@@ -218,6 +218,21 @@ impl PlatformAdapter for OneBotAdapter {
     }
 }
 
+/// 宽容的原生 ID 字符串解析：非空字符串或非零整数均可解析。
+fn id_as_string(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty() && trimmed != "0").then(|| trimmed.to_owned())
+        }
+        Value::Number(n) => {
+            let s = n.to_string();
+            (s != "0").then_some(s)
+        }
+        _ => None,
+    }
+}
+
 /// 宽容的数字 ID 解析：数字或数字字符串都接受，其余返回 `None`。
 ///
 /// NapCat 等实现可能把 message_id、qq、face id 下发为字符串。
@@ -261,71 +276,83 @@ impl OneBotAdapter {
 
         // 统一段模型只识别常用子集。未知 OneBot 段保留为 Custom；已知段若关键
         // 字段不是预期数字/字符串则会被丢弃，完整信息仍可从 raw 读取。
-        let segments =
-            v.get("message")
-                .and_then(|m| m.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|seg| {
-                            let seg_type = seg.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                            match seg_type {
-                                "text" => seg
-                                    .get("data")
-                                    .and_then(|d| d.get("text"))
-                                    .and_then(|t| t.as_str())
-                                    .map(|t| UnifiedSegment::Text {
-                                        text: t.to_string(),
-                                    }),
-                                "image" => seg
-                                    .get("data")
-                                    .and_then(|d| {
-                                        d.get("url")
-                                            .and_then(Value::as_str)
-                                            .filter(|url| !url.trim().is_empty())
-                                            .or_else(|| d.get("file").and_then(Value::as_str))
-                                    })
-                                    .map(|u| UnifiedSegment::Image { url: u.to_string() }),
-                                "at" => {
-                                    // 优先保留字符串形式的原生 ID（避免丢失前导零或超出 i64 范围）。
-                                    let qq = seg.get("data").and_then(|d| d.get("qq"));
-                                    match qq {
-                                        Some(Value::String(id)) if id == "all" => {
-                                            Some(UnifiedSegment::AtAll)
-                                        }
-                                        Some(Value::String(id)) if !id.is_empty() => {
-                                            Some(UnifiedSegment::AtUser {
-                                                user_id: id.clone(),
-                                            })
-                                        }
-                                        Some(value) => value
-                                            .as_i64()
-                                            .map(|user_id| UnifiedSegment::At { user_id })
-                                            .or_else(|| {
-                                                value.as_u64().map(|id| UnifiedSegment::AtUser {
-                                                    user_id: id.to_string(),
-                                                })
-                                            }),
-                                        None => None,
+        let segments = v
+            .get("message")
+            .and_then(|m| m.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|seg| {
+                        let seg_type = seg.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                        match seg_type {
+                            "text" => seg
+                                .get("data")
+                                .and_then(|d| d.get("text"))
+                                .and_then(|t| t.as_str())
+                                .map(|t| UnifiedSegment::Text {
+                                    text: t.to_string(),
+                                }),
+                            "image" => seg
+                                .get("data")
+                                .and_then(|d| {
+                                    d.get("url")
+                                        .and_then(Value::as_str)
+                                        .filter(|url| !url.trim().is_empty())
+                                        .or_else(|| d.get("file").and_then(Value::as_str))
+                                })
+                                .map(|u| UnifiedSegment::Image { url: u.to_string() }),
+                            "at" => {
+                                // 优先保留字符串形式的原生 ID（避免丢失前导零或超出 i64 范围）。
+                                let qq = seg.get("data").and_then(|d| d.get("qq"));
+                                match qq {
+                                    Some(Value::String(id)) if id == "all" => {
+                                        Some(UnifiedSegment::AtAll)
                                     }
-                                }
-                                "face" => id_as_i64(seg.get("data").and_then(|d| d.get("id")))
-                                    .map(|id| UnifiedSegment::Face { id }),
-                                "reply" => id_as_i64(seg.get("data").and_then(|d| d.get("id")))
-                                    .map(|id| UnifiedSegment::Reply {
-                                        message_id: id.to_string(),
-                                    }),
-                                _ => {
-                                    let data = seg.get("data").cloned().unwrap_or_default();
-                                    Some(UnifiedSegment::Custom {
-                                        type_name: seg_type.to_string(),
-                                        data,
-                                    })
+                                    Some(Value::String(id)) if !id.is_empty() => {
+                                        Some(UnifiedSegment::AtUser {
+                                            user_id: id.clone(),
+                                        })
+                                    }
+                                    Some(value) => value
+                                        .as_i64()
+                                        .map(|user_id| UnifiedSegment::At { user_id })
+                                        .or_else(|| {
+                                            value.as_u64().map(|id| UnifiedSegment::AtUser {
+                                                user_id: id.to_string(),
+                                            })
+                                        }),
+                                    None => None,
                                 }
                             }
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+                            "face" => id_as_i64(seg.get("data").and_then(|d| d.get("id")))
+                                .map(|id| UnifiedSegment::Face { id }),
+                            "reply" => {
+                                let data = seg.get("data");
+                                id_as_string(data.and_then(|d| d.get("id"))).map(|message_id| {
+                                    let text = data
+                                        .and_then(|d| d.get("text"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned);
+                                    let sender_id =
+                                        id_as_string(data.and_then(|d| d.get("sender_id")));
+                                    UnifiedSegment::Reply {
+                                        message_id,
+                                        text,
+                                        sender_id,
+                                    }
+                                })
+                            }
+                            _ => {
+                                let data = seg.get("data").cloned().unwrap_or_default();
+                                Some(UnifiedSegment::Custom {
+                                    type_name: seg_type.to_string(),
+                                    data,
+                                })
+                            }
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
 
         Ok(UnifiedEvent::Message(UnifiedMessage {
             message_id: v
@@ -359,20 +386,70 @@ impl OneBotAdapter {
     }
 
     fn parse_notice(&self, v: &Value) -> Result<UnifiedEvent> {
-        Ok(UnifiedEvent::Notice(UnifiedNotice {
-            self_id: v.get("self_id").and_then(|id| id.as_i64()).unwrap_or(0),
-            notice_type: v
-                .get("notice_type")
-                .and_then(|n| n.as_str())
-                .unwrap_or("")
-                .to_string(),
-            sub_type: v
-                .get("sub_type")
-                .and_then(|n| n.as_str())
-                .unwrap_or("")
-                .to_string(),
-            raw: v.clone(),
-        }))
+        use nuono_app::platform::normalization::NoticeKind;
+
+        let self_id = v.get("self_id").and_then(Value::as_i64).unwrap_or(0);
+        let self_id_str = id_as_string(v.get("self_id"));
+        let notice_type = v
+            .get("notice_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let sub_type = v
+            .get("sub_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let time = v.get("time").and_then(Value::as_i64).unwrap_or(0);
+        let group_id = id_as_string(v.get("group_id"));
+        let user_id = id_as_string(v.get("user_id"));
+        let operator_id = id_as_string(v.get("operator_id"));
+        let target_id = id_as_string(v.get("target_id"));
+
+        let (kind, actor_id, resolved_target) = match (notice_type.as_str(), sub_type.as_str()) {
+            ("group_increase", _) => {
+                let is_self = self_id_str.is_some() && user_id == self_id_str;
+                if is_self {
+                    (NoticeKind::BotJoined, operator_id, self_id_str)
+                } else {
+                    (NoticeKind::MemberJoined, operator_id, user_id)
+                }
+            }
+            ("group_decrease", sub) => {
+                let is_self = sub == "kick_me" || (self_id_str.is_some() && user_id == self_id_str);
+                if is_self {
+                    (NoticeKind::BotLeft, operator_id, self_id_str)
+                } else {
+                    (NoticeKind::MemberLeft, operator_id, user_id)
+                }
+            }
+            ("friend_add", _) => (NoticeKind::BotJoined, user_id, self_id_str),
+            ("notify", "poke") => (NoticeKind::Poke, user_id, target_id),
+            _ => {
+                let custom_kind = if sub_type.is_empty() {
+                    notice_type.clone()
+                } else {
+                    format!("{notice_type}.{sub_type}")
+                };
+                (
+                    NoticeKind::Custom {
+                        kind: custom_kind,
+                        data: v.clone(),
+                        raw: v.clone(),
+                    },
+                    operator_id.or(user_id),
+                    target_id,
+                )
+            }
+        };
+
+        Ok(UnifiedEvent::Notice(
+            UnifiedNotice::new(self_id, kind, notice_type, sub_type, v.clone())
+                .with_actor(actor_id)
+                .with_target(resolved_target)
+                .with_group(group_id)
+                .with_time(time),
+        ))
     }
 
     fn parse_request(&self, v: &Value) -> Result<UnifiedEvent> {
@@ -501,11 +578,101 @@ mod tests {
         );
         assert!(matches!(
             parsed[0],
-            nuono_app::platform::UnifiedSegment::Reply { ref message_id } if message_id == "998877"
+            nuono_app::platform::UnifiedSegment::Reply { ref message_id, .. } if message_id == "998877"
         ));
         assert!(matches!(
             parsed[1],
             nuono_app::platform::UnifiedSegment::AtAll
+        ));
+    }
+
+    #[test]
+    fn maps_onebot_notices_to_typed_notice_kind_and_normalizes_without_event_id() {
+        use nuono_app::platform::normalization::{
+            BotIdentity, ConversationRef, IdentityKind, IdentityRef, IdentityScheme, NoticeKind,
+            Platform, Utc,
+        };
+
+        let bot = BotIdentity::new(
+            "ob-1",
+            IdentityRef::new(
+                Platform::OneBot,
+                IdentityKind::Bot,
+                IdentityScheme::Native,
+                "10000",
+                None::<String>,
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        let now = Utc::now();
+
+        // 1. 普通成员进群 -> MemberJoined
+        let member_join = parse(
+            r#"{"post_type":"notice","notice_type":"group_increase","sub_type":"approve","self_id":10000,"group_id":30001,"user_id":20002,"operator_id":20001,"time":1700000000}"#,
+        );
+        let domain = crate::normalization::normalize_event(&bot, &member_join, now).unwrap();
+        assert_eq!(domain.notice(), Some(&NoticeKind::MemberJoined));
+        assert_eq!(domain.actor.as_ref().unwrap().value().as_str(), "20001");
+        assert_eq!(domain.target.as_ref().unwrap().value().as_str(), "20002");
+        assert!(matches!(
+            domain.conversation,
+            Some(ConversationRef::Group { ref group }) if group.value().as_str() == "30001"
+        ));
+
+        // 2. 机器人自己进群 -> BotJoined
+        let bot_join = parse(
+            r#"{"post_type":"notice","notice_type":"group_increase","sub_type":"invite","self_id":10000,"group_id":30001,"user_id":10000,"operator_id":20001,"time":1700000000}"#,
+        );
+        let domain = crate::normalization::normalize_event(&bot, &bot_join, now).unwrap();
+        assert_eq!(domain.notice(), Some(&NoticeKind::BotJoined));
+        assert_eq!(domain.target.as_ref(), Some(&bot.account_id));
+
+        // 3. 机器人被踢出群 -> BotLeft；普通成员退群 -> MemberLeft
+        let bot_left = parse(
+            r#"{"post_type":"notice","notice_type":"group_decrease","sub_type":"kick_me","self_id":10000,"group_id":30001,"user_id":10000,"operator_id":20001}"#,
+        );
+        let domain = crate::normalization::normalize_event(&bot, &bot_left, now).unwrap();
+        assert_eq!(domain.notice(), Some(&NoticeKind::BotLeft));
+        assert_eq!(domain.target.as_ref(), Some(&bot.account_id));
+
+        let member_left = parse(
+            r#"{"post_type":"notice","notice_type":"group_decrease","sub_type":"leave","self_id":10000,"group_id":30001,"user_id":20002,"operator_id":20002}"#,
+        );
+        let domain = crate::normalization::normalize_event(&bot, &member_left, now).unwrap();
+        assert_eq!(domain.notice(), Some(&NoticeKind::MemberLeft));
+        assert_eq!(domain.target.as_ref().unwrap().value().as_str(), "20002");
+
+        // 4. 添加好友 -> BotJoined（私聊会话）
+        let friend_add = parse(
+            r#"{"post_type":"notice","notice_type":"friend_add","self_id":10000,"user_id":20005}"#,
+        );
+        let domain = crate::normalization::normalize_event(&bot, &friend_add, now).unwrap();
+        assert_eq!(domain.notice(), Some(&NoticeKind::BotJoined));
+        assert_eq!(domain.actor.as_ref().unwrap().value().as_str(), "20005");
+        assert!(matches!(
+            domain.conversation,
+            Some(ConversationRef::Direct { .. })
+        ));
+
+        // 5. 戳一戳 -> Poke
+        let poke = parse(
+            r#"{"post_type":"notice","notice_type":"notify","sub_type":"poke","self_id":10000,"group_id":30001,"user_id":20001,"target_id":10000}"#,
+        );
+        let domain = crate::normalization::normalize_event(&bot, &poke, now).unwrap();
+        assert_eq!(domain.notice(), Some(&NoticeKind::Poke));
+        assert_eq!(domain.actor.as_ref().unwrap().value().as_str(), "20001");
+        assert_eq!(domain.target.as_ref(), Some(&bot.account_id));
+
+        // 6. 长尾通知 -> Custom
+        let recall = parse(
+            r#"{"post_type":"notice","notice_type":"group_recall","self_id":10000,"group_id":30001,"user_id":20002,"operator_id":20001,"message_id":777}"#,
+        );
+        let domain = crate::normalization::normalize_event(&bot, &recall, now).unwrap();
+        assert!(matches!(
+            domain.notice(),
+            Some(NoticeKind::Custom { kind, .. }) if kind == "group_recall"
         ));
     }
 }
