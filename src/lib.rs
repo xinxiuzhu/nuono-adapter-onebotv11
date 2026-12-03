@@ -334,10 +334,24 @@ impl OneBotAdapter {
                                         .map(str::to_owned);
                                     let sender_id =
                                         id_as_string(data.and_then(|d| d.get("sender_id")));
+                                    let images = data
+                                        .and_then(|d| d.get("images"))
+                                        .and_then(Value::as_array)
+                                        .map(|items| {
+                                            items
+                                                .iter()
+                                                .filter_map(Value::as_str)
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_owned)
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
                                     UnifiedSegment::Reply {
                                         message_id,
                                         text,
                                         sender_id,
+                                        images,
                                     }
                                 })
                             }
