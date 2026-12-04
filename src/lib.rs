@@ -43,7 +43,7 @@ impl PlatformAdapter for OneBotAdapter {
             handle_request: true,
             send_image: true,
             send_voice: true,
-            send_video: false,
+            send_video: true,
             custom_action: true,
         }
     }
@@ -243,6 +243,19 @@ fn id_as_i64(v: Option<&Value>) -> Option<i64> {
     })
 }
 
+/// 提取 OneBot 媒体段地址：优先使用可下载的 `url`，缺失或为空时回退到 `file`。
+fn media_source(data: &Value) -> Option<String> {
+    data.get("url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.trim().is_empty())
+        .or_else(|| {
+            data.get("file")
+                .and_then(Value::as_str)
+                .filter(|file| !file.trim().is_empty())
+        })
+        .map(str::to_owned)
+}
+
 impl OneBotAdapter {
     fn parse_message(&self, v: &Value) -> Result<UnifiedEvent> {
         // 缺失/类型不匹配的数字字段以 0 作为“未知”sentinel，以保持宽松兼容；
@@ -258,11 +271,7 @@ impl OneBotAdapter {
         let sender = v
             .get("sender")
             .map(|s| SenderInfo {
-                user_id: s
-                    .get("user_id")
-                    .and_then(|id| id.as_i64())
-                    .map(|id| id.to_string())
-                    .unwrap_or_default(),
+                user_id: id_as_string(s.get("user_id")).unwrap_or_default(),
                 nickname: s.get("nickname").and_then(|n| n.as_str()).map(String::from),
                 card: s.get("card").and_then(|n| n.as_str()).map(String::from),
                 role: s.get("role").and_then(|n| n.as_str()).map(String::from),
@@ -293,13 +302,29 @@ impl OneBotAdapter {
                                 }),
                             "image" => seg
                                 .get("data")
-                                .and_then(|d| {
-                                    d.get("url")
-                                        .and_then(Value::as_str)
-                                        .filter(|url| !url.trim().is_empty())
-                                        .or_else(|| d.get("file").and_then(Value::as_str))
-                                })
-                                .map(|u| UnifiedSegment::Image { url: u.to_string() }),
+                                .and_then(media_source)
+                                .map(|url| UnifiedSegment::Image { url }),
+                            "record" => seg
+                                .get("data")
+                                .and_then(media_source)
+                                .map(|url| UnifiedSegment::Voice { url }),
+                            "video" => seg
+                                .get("data")
+                                .and_then(media_source)
+                                .map(|url| UnifiedSegment::Video { url }),
+                            "file" => seg.get("data").and_then(|d| {
+                                let url = media_source(d)?;
+                                let name = d
+                                    .get("name")
+                                    .or_else(|| d.get("file_name"))
+                                    .or_else(|| d.get("file"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|name| !name.is_empty())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                Some(UnifiedSegment::File { url, name })
+                            }),
                             "at" => {
                                 // 优先保留字符串形式的原生 ID（避免丢失前导零或超出 i64 范围）。
                                 let qq = seg.get("data").and_then(|d| d.get("qq"));
@@ -369,11 +394,7 @@ impl OneBotAdapter {
             .unwrap_or_default();
 
         Ok(UnifiedEvent::Message(UnifiedMessage {
-            message_id: v
-                .get("message_id")
-                .and_then(|id| id.as_i64())
-                .map(|id| id.to_string())
-                .unwrap_or_default(),
+            message_id: id_as_string(v.get("message_id")).unwrap_or_default(),
             self_id,
             user_id,
             group_id,
@@ -688,5 +709,60 @@ mod tests {
             domain.notice(),
             Some(NoticeKind::Custom { kind, .. }) if kind == "group_recall"
         ));
+    }
+
+    #[test]
+    fn parses_media_segments_string_message_id_and_private_poke() {
+        use nuono_app::platform::{UnifiedEvent, UnifiedSegment};
+
+        let event = parse(
+            r#"{
+                "post_type":"message",
+                "message_type":"group",
+                "message_id":"msg-str-42",
+                "self_id":10000,
+                "group_id":30001,
+                "user_id":20001,
+                "sender":{"user_id":"20001","nickname":"测试员"},
+                "message":[
+                    {"type":"record","data":{"file":"voice.amr","url":"https://example.com/voice.amr"}},
+                    {"type":"video","data":{"file":"clip.mp4","url":""}},
+                    {"type":"file","data":{"file":"doc-id","url":"https://example.com/report.pdf","name":"report.pdf"}}
+                ]
+            }"#,
+        );
+        let UnifiedEvent::Message(msg) = event else {
+            panic!("expected message event");
+        };
+        assert_eq!(msg.message_id, "msg-str-42");
+        assert_eq!(msg.sender.user_id, "20001");
+        assert!(matches!(
+            &msg.segments[0],
+            UnifiedSegment::Voice { url } if url == "https://example.com/voice.amr"
+        ));
+        assert!(matches!(
+            &msg.segments[1],
+            UnifiedSegment::Video { url } if url == "clip.mp4"
+        ));
+        assert!(matches!(
+            &msg.segments[2],
+            UnifiedSegment::File { url, name } if url == "https://example.com/report.pdf" && name == "report.pdf"
+        ));
+        assert!(OneBotAdapter.capabilities().send_video);
+
+        // 私聊戳一戳（无 group_id）同样映射为 NoticeKind::Poke。
+        let private_poke = parse(
+            r#"{"post_type":"notice","notice_type":"notify","sub_type":"poke","self_id":10000,"user_id":20001,"target_id":10000}"#,
+        );
+        let UnifiedEvent::Notice(notice) = private_poke else {
+            panic!("expected notice event");
+        };
+        assert_eq!(
+            notice.kind,
+            nuono_app::platform::normalization::NoticeKind::Poke
+        );
+        assert_eq!(notice.actor_id.as_deref(), Some("20001"));
+        assert_eq!(notice.target_id.as_deref(), Some("10000"));
+        assert!(notice.group_id.is_none());
     }
 }
