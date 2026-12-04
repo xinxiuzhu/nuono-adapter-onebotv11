@@ -165,23 +165,39 @@ impl PlatformAdapter for OneBotAdapter {
                 flag,
                 approve,
                 remark,
-            } => {
-                let action_name = match request_type.as_str() {
-                    "friend" => "set_friend_add_request",
-                    _ => "set_group_add_request",
-                };
-                let mut params = serde_json::json!({
-                    "flag": flag,
-                    "approve": approve,
-                });
-                if let Some(r) = remark {
-                    params["remark"] = serde_json::json!(r);
+            } => match request_type.as_str() {
+                "friend" => {
+                    let mut params = serde_json::json!({
+                        "flag": flag,
+                        "approve": approve,
+                    });
+                    if let Some(r) = remark {
+                        params["remark"] = serde_json::json!(r);
+                    }
+                    serde_json::json!({
+                        "action": "set_friend_add_request",
+                        "params": params
+                    })
                 }
-                serde_json::json!({
-                    "action": action_name,
-                    "params": params
-                })
-            }
+                other => {
+                    let sub_type = match other {
+                        "invite" | "group.invite" => "invite",
+                        _ => "add",
+                    };
+                    let mut params = serde_json::json!({
+                        "flag": flag,
+                        "sub_type": sub_type,
+                        "approve": approve,
+                    });
+                    if let Some(r) = remark {
+                        params["reason"] = serde_json::json!(r);
+                    }
+                    serde_json::json!({
+                        "action": "set_group_add_request",
+                        "params": params
+                    })
+                }
+            },
             Action::Custom { action, params } => serde_json::json!({
                 "action": action,
                 "params": params
@@ -256,6 +272,152 @@ fn media_source(data: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// 反转义 OneBot v11 CQ 码文本与参数值（遵循标准顺序：先还原符号实体，最后还原 `&amp;`）。
+fn unescape_cq(raw: &str, in_param: bool) -> String {
+    let text = raw.replace("&#91;", "[").replace("&#93;", "]");
+    let text = if in_param {
+        text.replace("&#44;", ",")
+    } else {
+        text
+    };
+    text.replace("&amp;", "&")
+}
+
+/// 将单个 OneBot v11 消息段（无论来自 JSON 数组还是 CQ 码字符串）映射为 `UnifiedSegment`。
+fn parse_onebot_segment(seg_type: &str, data: Option<&Value>) -> Option<UnifiedSegment> {
+    match seg_type {
+        "text" => data
+            .and_then(|d| d.get("text"))
+            .and_then(|t| t.as_str())
+            .map(|t| UnifiedSegment::Text {
+                text: t.to_string(),
+            }),
+        "image" => data
+            .and_then(media_source)
+            .map(|url| UnifiedSegment::Image { url }),
+        "record" => data
+            .and_then(media_source)
+            .map(|url| UnifiedSegment::Voice { url }),
+        "video" => data
+            .and_then(media_source)
+            .map(|url| UnifiedSegment::Video { url }),
+        "file" => data.and_then(|d| {
+            let url = media_source(d)?;
+            let name = d
+                .get("name")
+                .or_else(|| d.get("file_name"))
+                .or_else(|| d.get("file"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("")
+                .to_owned();
+            Some(UnifiedSegment::File { url, name })
+        }),
+        "at" => {
+            // 优先保留字符串形式的原生 ID（避免丢失前导零或超出 i64 范围）。
+            let qq = data.and_then(|d| d.get("qq"));
+            match qq {
+                Some(Value::String(id)) if id == "all" => Some(UnifiedSegment::AtAll),
+                Some(Value::String(id)) if !id.is_empty() => Some(UnifiedSegment::AtUser {
+                    user_id: id.clone(),
+                }),
+                Some(value) => value
+                    .as_i64()
+                    .map(|user_id| UnifiedSegment::At { user_id })
+                    .or_else(|| {
+                        value.as_u64().map(|id| UnifiedSegment::AtUser {
+                            user_id: id.to_string(),
+                        })
+                    }),
+                None => None,
+            }
+        }
+        "face" => id_as_i64(data.and_then(|d| d.get("id"))).map(|id| UnifiedSegment::Face { id }),
+        "reply" => id_as_string(data.and_then(|d| d.get("id"))).map(|message_id| {
+            let text = data
+                .and_then(|d| d.get("text"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let sender_id = id_as_string(data.and_then(|d| d.get("sender_id")));
+            let images = data
+                .and_then(|d| d.get("images"))
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            UnifiedSegment::Reply {
+                message_id,
+                text,
+                sender_id,
+                images,
+            }
+        }),
+        _ => Some(UnifiedSegment::Custom {
+            type_name: seg_type.to_string(),
+            data: data.cloned().unwrap_or_default(),
+        }),
+    }
+}
+
+/// 解析 OneBot v11 CQ 码字符串格式（`[CQ:type,k=v,...]`）为统一消息段列表。
+fn parse_cq_string_segments(input: &str) -> Vec<UnifiedSegment> {
+    let mut segments = Vec::new();
+    let mut cursor = 0;
+
+    while let Some(rel) = input[cursor..].find("[CQ:") {
+        let start = cursor + rel;
+        let Some(end_rel) = input[start + 4..].find(']') else {
+            break;
+        };
+        let end = start + 4 + end_rel + 1;
+        let inner = &input[start + 4..end - 1];
+        let mut parts = inner.split(',');
+        let seg_type = parts.next().unwrap_or("").trim();
+        if seg_type.is_empty()
+            || !seg_type
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            cursor = start + 4;
+            continue;
+        }
+        if start > cursor {
+            segments.push(UnifiedSegment::Text {
+                text: unescape_cq(&input[cursor..start], false),
+            });
+        }
+        let mut map = serde_json::Map::new();
+        for pair in parts {
+            if let Some((key, val)) = pair.split_once('=') {
+                let key = key.trim();
+                if !key.is_empty() {
+                    map.insert(key.to_owned(), Value::String(unescape_cq(val, true)));
+                }
+            }
+        }
+        let data = Value::Object(map);
+        if let Some(segment) = parse_onebot_segment(seg_type, Some(&data)) {
+            segments.push(segment);
+        }
+        cursor = end;
+    }
+
+    if cursor < input.len() {
+        segments.push(UnifiedSegment::Text {
+            text: unescape_cq(&input[cursor..], false),
+        });
+    }
+    segments
+}
+
 impl OneBotAdapter {
     fn parse_message(&self, v: &Value) -> Result<UnifiedEvent> {
         // 缺失/类型不匹配的数字字段以 0 作为“未知”sentinel，以保持宽松兼容；
@@ -283,115 +445,18 @@ impl OneBotAdapter {
                 role: None,
             });
 
-        // 统一段模型只识别常用子集。未知 OneBot 段保留为 Custom；已知段若关键
-        // 字段不是预期数字/字符串则会被丢弃，完整信息仍可从 raw 读取。
-        let segments = v
-            .get("message")
-            .and_then(|m| m.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|seg| {
-                        let seg_type = seg.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                        match seg_type {
-                            "text" => seg
-                                .get("data")
-                                .and_then(|d| d.get("text"))
-                                .and_then(|t| t.as_str())
-                                .map(|t| UnifiedSegment::Text {
-                                    text: t.to_string(),
-                                }),
-                            "image" => seg
-                                .get("data")
-                                .and_then(media_source)
-                                .map(|url| UnifiedSegment::Image { url }),
-                            "record" => seg
-                                .get("data")
-                                .and_then(media_source)
-                                .map(|url| UnifiedSegment::Voice { url }),
-                            "video" => seg
-                                .get("data")
-                                .and_then(media_source)
-                                .map(|url| UnifiedSegment::Video { url }),
-                            "file" => seg.get("data").and_then(|d| {
-                                let url = media_source(d)?;
-                                let name = d
-                                    .get("name")
-                                    .or_else(|| d.get("file_name"))
-                                    .or_else(|| d.get("file"))
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|name| !name.is_empty())
-                                    .unwrap_or("")
-                                    .to_owned();
-                                Some(UnifiedSegment::File { url, name })
-                            }),
-                            "at" => {
-                                // 优先保留字符串形式的原生 ID（避免丢失前导零或超出 i64 范围）。
-                                let qq = seg.get("data").and_then(|d| d.get("qq"));
-                                match qq {
-                                    Some(Value::String(id)) if id == "all" => {
-                                        Some(UnifiedSegment::AtAll)
-                                    }
-                                    Some(Value::String(id)) if !id.is_empty() => {
-                                        Some(UnifiedSegment::AtUser {
-                                            user_id: id.clone(),
-                                        })
-                                    }
-                                    Some(value) => value
-                                        .as_i64()
-                                        .map(|user_id| UnifiedSegment::At { user_id })
-                                        .or_else(|| {
-                                            value.as_u64().map(|id| UnifiedSegment::AtUser {
-                                                user_id: id.to_string(),
-                                            })
-                                        }),
-                                    None => None,
-                                }
-                            }
-                            "face" => id_as_i64(seg.get("data").and_then(|d| d.get("id")))
-                                .map(|id| UnifiedSegment::Face { id }),
-                            "reply" => {
-                                let data = seg.get("data");
-                                id_as_string(data.and_then(|d| d.get("id"))).map(|message_id| {
-                                    let text = data
-                                        .and_then(|d| d.get("text"))
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned);
-                                    let sender_id =
-                                        id_as_string(data.and_then(|d| d.get("sender_id")));
-                                    let images = data
-                                        .and_then(|d| d.get("images"))
-                                        .and_then(Value::as_array)
-                                        .map(|items| {
-                                            items
-                                                .iter()
-                                                .filter_map(Value::as_str)
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                                .map(str::to_owned)
-                                                .collect()
-                                        })
-                                        .unwrap_or_default();
-                                    UnifiedSegment::Reply {
-                                        message_id,
-                                        text,
-                                        sender_id,
-                                        images,
-                                    }
-                                })
-                            }
-                            _ => {
-                                let data = seg.get("data").cloned().unwrap_or_default();
-                                Some(UnifiedSegment::Custom {
-                                    type_name: seg_type.to_string(),
-                                    data,
-                                })
-                            }
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        // 同时支持 OneBot v11 数组格式与 CQ 码字符串格式；未知段保留为 Custom，完整原始负载仍保留在 raw 中。
+        let segments = match v.get("message") {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|seg| {
+                    let seg_type = seg.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    parse_onebot_segment(seg_type, seg.get("data"))
+                })
+                .collect(),
+            Some(Value::String(cq)) => parse_cq_string_segments(cq),
+            _ => Vec::new(),
+        };
 
         Ok(UnifiedEvent::Message(UnifiedMessage {
             message_id: id_as_string(v.get("message_id")).unwrap_or_default(),
@@ -466,6 +531,8 @@ impl OneBotAdapter {
                 } else {
                     format!("{notice_type}.{sub_type}")
                 };
+                let resolved_target = target_id
+                    .or_else(|| operator_id.is_some().then_some(user_id.clone()).flatten());
                 (
                     NoticeKind::Custom {
                         kind: custom_kind,
@@ -473,7 +540,7 @@ impl OneBotAdapter {
                         raw: v.clone(),
                     },
                     operator_id.or(user_id),
-                    target_id,
+                    resolved_target,
                 )
             }
         };
@@ -764,5 +831,76 @@ mod tests {
         assert_eq!(notice.actor_id.as_deref(), Some("20001"));
         assert_eq!(notice.target_id.as_deref(), Some("10000"));
         assert!(notice.group_id.is_none());
+    }
+
+    #[test]
+    fn parses_cq_code_string_messages_with_standard_unescaping() {
+        use nuono_app::platform::UnifiedSegment;
+
+        let parsed = segments(
+            r#"{"post_type":"message","message_type":"group","message":"[CQ:reply,id=99]你好 &#91;世界&#93; &amp; [CQ:at,qq=12345] [CQ:image,file=a&#44;b.png] [CQ:face,id=178] [CQ:at,qq=all]"}"#,
+        );
+        assert!(matches!(
+            &parsed[0],
+            UnifiedSegment::Reply { message_id, .. } if message_id == "99"
+        ));
+        assert!(matches!(
+            &parsed[1],
+            UnifiedSegment::Text { text } if text == "你好 [世界] & "
+        ));
+        assert!(matches!(
+            &parsed[2],
+            UnifiedSegment::AtUser { user_id } if user_id == "12345"
+        ));
+        assert!(matches!(
+            &parsed[4],
+            UnifiedSegment::Image { url } if url == "a,b.png"
+        ));
+        assert!(matches!(&parsed[6], UnifiedSegment::Face { id: 178 }));
+        assert!(matches!(&parsed[8], UnifiedSegment::AtAll));
+    }
+
+    #[test]
+    fn builds_standard_request_actions_and_preserves_ban_recall_targets() {
+        use nuono_app::platform::{Action, UnifiedEvent};
+        use serde_json::json;
+
+        let friend = OneBotAdapter.build_action(&Action::HandleRequest {
+            request_type: "friend".into(),
+            flag: "f-1".into(),
+            approve: true,
+            remark: Some("备注名".into()),
+        });
+        assert_eq!(
+            friend,
+            json!({
+                "action": "set_friend_add_request",
+                "params": { "flag": "f-1", "approve": true, "remark": "备注名" }
+            })
+        );
+
+        let group_decline = OneBotAdapter.build_action(&Action::HandleRequest {
+            request_type: "group.invite".into(),
+            flag: "g-1".into(),
+            approve: false,
+            remark: Some("暂不接受".into()),
+        });
+        assert_eq!(
+            group_decline,
+            json!({
+                "action": "set_group_add_request",
+                "params": { "flag": "g-1", "sub_type": "invite", "approve": false, "reason": "暂不接受" }
+            })
+        );
+
+        // 群禁言与撤回通知应同时保留操作者 actor_id 与目标成员 target_id。
+        let ban = parse(
+            r#"{"post_type":"notice","notice_type":"group_ban","sub_type":"ban","self_id":10000,"group_id":30001,"operator_id":20001,"user_id":20002,"duration":600}"#,
+        );
+        let UnifiedEvent::Notice(notice) = ban else {
+            panic!("expected notice event");
+        };
+        assert_eq!(notice.actor_id.as_deref(), Some("20001"));
+        assert_eq!(notice.target_id.as_deref(), Some("20002"));
     }
 }
